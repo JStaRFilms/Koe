@@ -1,4 +1,6 @@
 import {
+  Alert,
+  Linking,
   ScrollView,
   StyleSheet,
   Text,
@@ -13,6 +15,7 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Colors, Spacing, Typography } from '../src/constants/Theme';
 import { RECORDER_STATES, type ScreenStage } from '../src/constants/RecorderStates';
 import { useRecordingPipeline } from '../src/hooks/use-recording-pipeline';
+import { TranscriptResult } from '../src/components/TranscriptResult';
 import { StatusCard } from '../src/components/StatusCard';
 import { GridBackground } from '../src/components/GridBackground';
 import { ScanlineOverlay } from '../src/components/ScanlineOverlay';
@@ -28,6 +31,7 @@ export default function RecorderScreen() {
   const {
     status,
     usageStats,
+    hydrated,
     hasPendingRetry,
     isRecording,
     durationMillis,
@@ -115,7 +119,8 @@ export default function RecorderScreen() {
       return;
     }
 
-    if (status.stage === 'error') {
+    if (status.permissionBlocked) {
+      await Linking.openSettings();
       reset();
       return;
     }
@@ -123,10 +128,15 @@ export default function RecorderScreen() {
     await startRecording();
   };
 
-  const durationSeconds = Math.max(0, Math.round(durationMillis / 1000));
+  const durationSeconds = Math.floor(durationMillis / 1000);
+  const busy = !hydrated || stage === 'processing';
+  const confirmDiscard = () => Alert.alert('Discard this take?', 'This deletes the saved audio and any partial transcript.', [
+    { text: 'Keep', style: 'cancel' },
+    { text: 'Discard', style: 'destructive', onPress: () => void discardRetrySession() },
+  ]);
 
   return (
-    <View style={styles.outer}>
+    <View style={[styles.outer, { backgroundColor: theme.background }]}>
       <GridBackground />
       <ScanlineOverlay />
 
@@ -148,18 +158,15 @@ export default function RecorderScreen() {
                 ? 'Live'
                 : status.stage === 'processing'
                   ? 'Working'
-                  : 'Ready'}
+                  : stage === 'copied' ? 'Transcript' : hasPendingRetry ? 'Saved take' : 'Ready'}
             </Text>
           </View>
           <Text style={[styles.title, { color: theme.text, fontFamily: Typography.fonts.deco }]}>
             Koe <Text style={{ color: theme.accent }}>{'\u58F0'}</Text>
           </Text>
-          <Text style={[styles.subtitle, { color: theme.textMuted }]}>
-            Your voice, everywhere.
-          </Text>
         </View>
 
-        <View style={styles.visualizationContainer}>
+        {(stage === 'recording' || stage === 'processing') && <View style={styles.visualizationContainer}>
           <Animated.View
             pointerEvents="none"
             style={[
@@ -198,36 +205,41 @@ export default function RecorderScreen() {
               />
             ))}
           </View>
-        </View>
+        </View>}
 
-        <StatusCard
-          label={isRecording ? `Recording ${durationSeconds}s` : status.label}
-          detail={status.error || status.transcript || stateMeta.detail}
-          toneColor={stateMeta.toneColor}
-          progress={status.progress}
-          stream={status.stage === 'processing'}
-        />
+        {stage === 'copied' && status.rawTranscript ? (
+          <TranscriptResult raw={status.rawTranscript} polished={status.refinedTranscript} />
+        ) : (
+          <StatusCard
+            label={stage === 'recording' ? `Recording  ${Math.floor(durationSeconds / 60)}:${String(durationSeconds % 60).padStart(2, '0')}` : status.label}
+            detail={status.error || status.transcript || stateMeta.detail}
+            toneColor={stage === 'error' || stage === 'recording' ? theme.text : theme.accent}
+            progress={status.progress}
+          />
+        )}
 
         <View style={styles.actionSection}>
           <BrutalButton
             onPress={handlePrimaryPress}
-            title={stateMeta.actionLabel}
-            variant={status.stage === 'recording' ? 'danger' : 'primary'}
-            disabled={status.stage === 'processing'}
-            style={{ width: '100%' }}
+            title={status.permissionBlocked ? 'Open settings' : stage === 'error' && hasPendingRetry ? 'Transcribe saved take' : stateMeta.actionLabel}
+            variant={stage === 'recording' ? 'danger' : 'primary'}
+            disabled={busy}
           />
+          {stage === 'recording' && (
+            <BrutalButton onPress={() => void stopAndProcess('verbatim')} title="Stop · verbatim" variant="outline" />
+          )}
 
-          {!isRecording && !hasPendingRetry && (
+          {!busy && !isRecording && !hasPendingRetry && stage !== 'error' && (
             <View style={[styles.importPanel, { borderColor: theme.border }]}>
               <View style={styles.importToggleRow}>
                 <View style={{ flex: 1 }}>
                   <Text style={[styles.importToggleLabel, { color: theme.text }]}>Refine after import</Text>
-                  <Text style={[styles.importToggleHelp, { color: theme.textMuted }]}>On returns raw + polished text. Off keeps raw transcription only.</Text>
+                  <Text style={[styles.importToggleHelp, { color: theme.textMuted }]}>Keep both versions or transcribe only.</Text>
                 </View>
                 <Switch
                   value={enhanceImportedAudio}
                   onValueChange={setEnhanceImportedAudio}
-                  disabled={status.stage === 'processing'}
+                  accessibilityLabel="Refine after import"
                   trackColor={{ false: theme.border, true: theme.accent }}
                   thumbColor={theme.text}
                 />
@@ -236,23 +248,12 @@ export default function RecorderScreen() {
                 onPress={() => void importAudioFile(enhanceImportedAudio)}
                 title={enhanceImportedAudio ? "Import + refine audio file" : "Import raw audio file"}
                 variant="outline"
-                disabled={status.stage === 'processing'}
                 style={{ width: '100%' }}
               />
             </View>
           )}
 
-          <View style={styles.helperSection}>
-            <Text style={[styles.helperText, { color: theme.textMuted }]}>
-              {status.stage === 'recording'
-                ? 'Listening. Tap again to stop.'
-                : status.stage === 'processing'
-                  ? 'Transcribing your audio into text.'
-                  : 'Record live or import a file. Use the import toggle to choose raw-only or refined output.'}
-            </Text>
-          </View>
-
-          {(isRecording || hasPendingRetry) && (
+          {!busy && (isRecording || hasPendingRetry) && (
             <View style={styles.secondaryActions}>
               {isRecording && (
                 <BrutalButton
@@ -264,8 +265,8 @@ export default function RecorderScreen() {
               )}
               {hasPendingRetry && (
                 <BrutalButton
-                  onPress={discardRetrySession}
-                  title="Discard saved audio"
+                  onPress={confirmDiscard}
+                  title="Discard saved take"
                   variant="danger"
                   style={{ width: '100%' }}
                 />
@@ -310,17 +311,18 @@ const styles = StyleSheet.create({
   },
   content: {
     padding: Spacing.xl,
-    paddingTop: Spacing.xxl,
-    gap: Spacing.xl,
+    paddingTop: Spacing.lg,
+    gap: Spacing.lg,
   },
   hero: {
+    flexDirection: 'row-reverse',
+    justifyContent: 'space-between',
     alignItems: 'center',
-    gap: Spacing.sm,
   },
   badge: {
     borderWidth: 1,
     paddingHorizontal: Spacing.md,
-    paddingVertical: Spacing.xxs,
+    paddingVertical: Spacing.sm,
     backgroundColor: 'rgba(0,0,0,0.05)',
   },
   badgeText: {
@@ -329,16 +331,12 @@ const styles = StyleSheet.create({
     letterSpacing: 1,
   },
   title: {
-    fontSize: Typography.sizes.xxxl,
+    fontSize: Typography.sizes.xxl,
     fontWeight: '800',
     letterSpacing: -1,
   },
-  subtitle: {
-    fontSize: Typography.sizes.sm,
-    letterSpacing: 1,
-  },
   visualizationContainer: {
-    height: 120,
+    height: 84,
     justifyContent: 'center',
     alignItems: 'center',
     overflow: 'hidden',
@@ -348,7 +346,7 @@ const styles = StyleSheet.create({
     width: width * 0.42,
     height: 72,
     borderRadius: 18,
-    top: 24,
+    top: 6,
   },
   waveformContainer: {
     flexDirection: 'row',
@@ -360,7 +358,7 @@ const styles = StyleSheet.create({
     borderRadius: 2,
   },
   actionSection: {
-    paddingTop: Spacing.md,
+    gap: Spacing.md,
   },
   importPanel: {
     borderWidth: 1,
@@ -384,18 +382,8 @@ const styles = StyleSheet.create({
     lineHeight: 18,
     marginTop: 4,
   },
-  helperSection: {
-    alignItems: 'center',
-    paddingVertical: Spacing.md,
-  },
-  helperText: {
-    fontSize: Typography.sizes.xs,
-    lineHeight: 18,
-    textAlign: 'center',
-  },
   secondaryActions: {
     gap: Spacing.md,
-    marginTop: Spacing.md,
   },
   footer: {
     paddingVertical: Spacing.xl,

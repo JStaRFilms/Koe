@@ -47,9 +47,9 @@ export async function requestMicrophonePermission(): Promise<PermissionResponse>
 export async function configureRecordingAudioMode(): Promise<void> {
   await setAudioModeAsync({
     allowsRecording: true,
-    allowsBackgroundRecording: true,
+    allowsBackgroundRecording: false,
     playsInSilentMode: true,
-    shouldPlayInBackground: true,
+    shouldPlayInBackground: false,
     shouldRouteThroughEarpiece: false,
     ...(process.env.EXPO_OS === 'ios' ? { interruptionMode: 'doNotMix' as const } : {}),
   });
@@ -66,17 +66,25 @@ export async function resetRecordingAudioMode(): Promise<void> {
   });
 }
 
-export async function startRecorder(recorder: AudioRecorder): Promise<void> {
-  await configureRecordingAudioMode();
-  await recorder.prepareToRecordAsync(DEFAULT_RECORDING_OPTIONS);
-  recorder.record();
+export async function startRecorder(recorder: AudioRecorder, rotating = false): Promise<void> {
+  if (!rotating) await configureRecordingAudioMode();
+  try {
+    await recorder.prepareToRecordAsync(DEFAULT_RECORDING_OPTIONS);
+    recorder.record();
+  } catch (error) {
+    await resetRecordingAudioMode();
+    throw error;
+  }
 }
 
-export async function stopRecorder(recorder: AudioRecorder): Promise<CompletedRecording> {
+export async function stopRecorder(recorder: AudioRecorder, rotating = false): Promise<CompletedRecording> {
   const preStopState = recorder.getStatus();
-  await recorder.stop();
+  try {
+    await recorder.stop();
+  } finally {
+    if (!rotating) await resetRecordingAudioMode();
+  }
   const state = recorder.getStatus();
-  await resetRecordingAudioMode();
 
   return {
     uri: recorder.uri ?? state.url ?? preStopState.url,
@@ -87,9 +95,9 @@ export async function stopRecorder(recorder: AudioRecorder): Promise<CompletedRe
 export async function cancelRecorder(recorder: AudioRecorder): Promise<void> {
   const state = recorder.getStatus();
 
-  if (state.isRecording) {
-    await recorder.stop();
+  try {
+    if (state.isRecording) await recorder.stop();
+  } finally {
+    await resetRecordingAudioMode();
   }
-
-  await resetRecordingAudioMode();
 }

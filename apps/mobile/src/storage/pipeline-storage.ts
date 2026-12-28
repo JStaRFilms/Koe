@@ -57,24 +57,6 @@ export async function clearRetryState(): Promise<void> {
   await SecureStore.deleteItemAsync(RETRY_STATE_STORAGE_KEY);
 }
 
-export async function markRetryStateInterrupted(): Promise<PersistedRetryState | null> {
-  const existing = await loadRetryState();
-  if (!existing) {
-    return null;
-  }
-
-  const updated: PersistedRetryState = {
-    ...existing,
-    interrupted: true,
-    lastError:
-      existing.lastError ??
-      'The app was suspended before processing finished. Retry the saved recording to continue.',
-  };
-
-  await saveRetryState(updated);
-  return updated;
-}
-
 export async function loadUsageTracker(): Promise<UsageTracker> {
   const stats = await loadJson<UsageStats>(USAGE_STATS_STORAGE_KEY);
   return new UsageTracker(stats ?? undefined);
