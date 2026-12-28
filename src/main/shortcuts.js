@@ -9,7 +9,7 @@ const { ensureProcessingReady } = require('./services/processing-readiness');
 const historyService = require('./services/history');
 const pendingRetryService = require('./services/pending-retry');
 const { showPillWindow } = require('./services/pill-window');
-const { closeSettingsWindow } = require('./settings-window');
+const { closeSettingsWindow, getSettingsWindow } = require('./settings-window');
 const logger = require('./services/logger');
 
 const RETRY_LAST_HOTKEY = 'CommandOrControl+Shift+,';
@@ -52,10 +52,12 @@ function handleRecordingToggle(mainWindow) {
 }
 
 async function handleRetryLastTranscript(mainWindow) {
-    const target = captureTarget();
     const retrySessionId = Date.now();
+    const settings = getSettingsWindow();
+    const restoringFocus = settings && !settings.isDestroyed() && settings.isFocused();
     closeSettingsWindow();
-    await wait(200);
+    if (restoringFocus) await wait(200);
+    const target = captureTarget();
 
     if (mainWindow && !mainWindow.isDestroyed()) {
         showPillWindow(mainWindow);
@@ -155,21 +157,21 @@ function unregisterShortcuts() {
 }
 
 function updateHotkey(mainWindow, newHotkey) {
-    unregisterShortcuts();
-
+    // Swap only the recording binding. A running take owns its stop shortcut.
+    if (newHotkey === currentHotkey) return true;
     const registered = globalShortcut.register(newHotkey, () => {
         handleRecordingToggle(mainWindow);
     });
 
     if (registered) {
+        if (currentHotkey) globalShortcut.unregister(currentHotkey);
         currentHotkey = newHotkey;
-        registerRetryShortcut(mainWindow);
+        if (!globalShortcut.isRegistered(RETRY_LAST_HOTKEY)) registerRetryShortcut(mainWindow);
         logger.info(`Global shortcut updated to ${newHotkey}.`);
         return true;
     }
 
     logger.error(`Failed to register new hotkey ${newHotkey}.`);
-    registerShortcuts(mainWindow);
     return false;
 }
 

@@ -272,8 +272,8 @@ let ownsVerbatimKey = false;
 
 function setRecordingState(state, mainWindow) {
     isRecording = state;
-    if (state && !globalShortcut.isRegistered(verbatimKey)) {
-        ownsVerbatimKey = globalShortcut.register(verbatimKey, () => {
+    if (state && !ownsVerbatimKey) {
+        ownsVerbatimKey = !globalShortcut.isRegistered(verbatimKey) && globalShortcut.register(verbatimKey, () => {
             const current = getRecordingState();
             if (!current.isRecording) return;
             getCapture(current.sessionId).verbatim = true;
@@ -281,6 +281,9 @@ function setRecordingState(state, mainWindow) {
             setRecordingState(false, mainWindow);
             mainWindow.webContents.send(CHANNELS.RECORDING_TOGGLED, stopped);
         });
+        if (!ownsVerbatimKey) {
+            logger.warn(`Verbatim stop shortcut ${verbatimKey} unavailable. Use the recording toggle to stop.`);
+        }
     } else if (!state && ownsVerbatimKey) {
         globalShortcut.unregister(verbatimKey);
         ownsVerbatimKey = false;

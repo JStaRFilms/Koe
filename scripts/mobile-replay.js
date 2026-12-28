@@ -22,7 +22,10 @@ const native = `
   export const getAccountSession = async () => null, getGroqApiKey = async () => 'offline';
   export const getAccountSnapshot = async () => null, loadAppSettings = async () => ({ enhanceText: true });
   export const addToHistory = async entry => s.history.push(entry);
-  export const getItemAsync = async key => s.storage[key], setItemAsync = async (key,value) => s.storage[key] = value;
+  export const getItemAsync = async key => s.storage[key], setItemAsync = async (key,value) => {
+    if (s.failSave && JSON.parse(value).lastError) throw Error('Write failed');
+    s.storage[key] = value;
+  };
   export const deleteItemAsync = async key => delete s.storage[key];
   export const setStringAsync = async value => { s.clipboard = value; return true; };
   export const NotificationFeedbackType = {}, ImpactFeedbackStyle = {}, notificationAsync = async () => {}, impactAsync = async () => {};
@@ -95,7 +98,10 @@ async function replay() {
         await shot('recovery');
         await click('TRANSCRIBE SAVED TAKE');
         await see('Offline');
-        await page.evaluate(() => { window.sim.offline = false; });
+        await page.evaluate(() => { window.sim.failSave = true; });
+        await click('TRANSCRIBE SAVED TAKE');
+        await see('Offline Storage unavailable. Retry before closing Koe.');
+        await page.evaluate(() => { window.sim.offline = false; window.sim.failSave = false; });
         await click('TRANSCRIBE SAVED TAKE');
         await see('Polished text copied');
         await click('RECORD AGAIN');
@@ -109,10 +115,10 @@ async function replay() {
         const result = await state();
         assert.equal(result.polishes, 2);
         assert.equal(result.history.length, 3);
-        assert.equal(result.sends, 4);
+        assert.equal(result.sends, 5);
         assert.equal(result.storage.koe_mobile_retry_state_v1, undefined);
         assert.equal(new Set(result.deleted).size, 4);
-        console.log('PASS: permission, short take, polished + verbatim copy, interruption, remount, offline retry, verbatim stop, cancel, audio cleanup');
+        console.log('PASS: permission, short take, polished + verbatim copy, interruption, remount, offline + storage failure, retry, verbatim stop, cancel, audio cleanup');
     } finally {
         await browser.close();
     }

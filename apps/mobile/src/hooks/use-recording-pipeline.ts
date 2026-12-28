@@ -390,6 +390,7 @@ export function useRecordingPipeline() {
     // Restart capture before checkpointing. Stop/cancel wait for this write before replacing it.
     const checkpoint = buildRetryState(activeSession.sessionId, activeSession.chunkUris,
       activeSession.totalDurationMillis, activeSession.createdAt, activeSession.chunkDurationsMillis);
+    // Only a later launch reads this checkpoint, if stop/cancel never replaced it.
     checkpoint.interrupted = true;
     checkpoint.lastError = 'Only completed parts were recovered. Transcribe them or discard this take.';
     await saveRetryState(checkpoint).catch(() => {});
@@ -621,7 +622,7 @@ export function useRecordingPipeline() {
         retryStateRef.current = failedState;
         setHasPendingRetry(true);
         await saveRetryState(failedState).catch(() => {
-          failedState.lastError = 'Storage unavailable. Retry before closing Koe.';
+          failedState.lastError = `${message} Storage unavailable. Retry before closing Koe.`;
         });
 
         setStatus({

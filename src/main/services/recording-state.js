@@ -16,6 +16,7 @@ function setRecording(nextState) {
         currentSessionId += 1;
         active = {
             timing: new DictationTiming('live', currentSessionId === 1 ? 'cold' : 'warm'),
+            // Capture immediately without delaying mic startup. The paste queue awaits this token.
             target: captureTarget(),
             verbatim: false
         };

@@ -200,7 +200,7 @@ async function init() {
 
     if (window.api.onTranscriptionPreview) {
         window.api.onTranscriptionPreview((payload) => {
-            if (!payload || payload.sessionId !== activeSessionId || !payload.text) {
+            if (!isRecording || !payload?.text || payload.sessionId !== activeSessionId) {
                 return;
             }
 
