@@ -2,6 +2,7 @@ const { globalShortcut } = require('electron');
 const { CHANNELS, DEFAULT_SETTINGS } = require('../shared/constants');
 const { getSetting } = require('./services/settings');
 const { setRecordingState } = require('./tray');
+const { captureTarget } = require('./services/clipboard');
 const { getRecordingState, toggleRecording } = require('./services/recording-state');
 const { retryAndPasteTranscript } = require('./services/retry-transcript');
 const { ensureProcessingReady } = require('./services/processing-readiness');
@@ -51,6 +52,7 @@ function handleRecordingToggle(mainWindow) {
 }
 
 async function handleRetryLastTranscript(mainWindow) {
+    const target = captureTarget();
     const retrySessionId = Date.now();
     closeSettingsWindow();
     await wait(200);
@@ -61,6 +63,7 @@ async function handleRetryLastTranscript(mainWindow) {
 
     try {
         const result = await retryAndPasteTranscript(null, {
+            target,
             onStatus: (status) => {
                 sendRetryStatus(mainWindow, status, retrySessionId);
             }
@@ -80,6 +83,7 @@ async function handleRetryLastTranscript(mainWindow) {
             if (result?.refinedText) {
                 mainWindow.webContents.send(CHANNELS.TRANSCRIPTION_COMPLETE, {
                     text: result.refinedText,
+                    pasted: result.pasted,
                     sessionId: retrySessionId,
                     forceDisplay: true
                 });

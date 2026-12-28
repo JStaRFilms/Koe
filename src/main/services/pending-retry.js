@@ -101,8 +101,9 @@ function cleanupManifestFiles(manifest) {
     }
 }
 
-function clearPendingRetry() {
+function clearPendingRetry(sessionId) {
     const manifest = getPendingRetry();
+    if (sessionId != null && manifest?.sessionId !== sessionId) return;
     if (manifest) {
         cleanupManifestFiles(manifest);
     }

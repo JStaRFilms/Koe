@@ -245,6 +245,17 @@ function setupIpcHandlers(mainWindow) {
         closeSettingsWindow();
     });
 
+    ipcMain.on('audio:recorder-state', (event, sessionId, ready) => {
+        const { getCapture, getRecordingState, setRecording } = require('./services/recording-state');
+        const capture = getCapture(sessionId);
+        if (!capture || !getRecordingState().isRecording || event.sender !== mainWindow.webContents) return;
+        if (ready) capture.timing.ready();
+        else {
+            setRecording(false);
+            require('./tray').setRecordingState(false, mainWindow);
+        }
+    });
+
     ipcMain.on(CHANNELS.AUDIO_SEGMENT, (event, audioData) => {
         sessionManager.handleSegment(audioData).catch((error) => {
             logger.error('[Pipeline] Failed to enqueue audio segment:', error);

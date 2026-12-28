@@ -19,6 +19,7 @@ async function loadVAD() {
 }
 
 let vad;
+let activeStream;
 let isListening = false;
 let currentSessionId = null;
 let currentSequence = 0;
@@ -166,6 +167,12 @@ async function listAudioInputDevices() {
 }
 
 async function openMicStream(contextLabel) {
+    // Ask for the default input directly. Enumerate alternatives only on device failure.
+    try {
+        return await navigator.mediaDevices.getUserMedia({ audio: buildAudioConstraints() });
+    } catch (error) {
+        if (error.name === 'NotAllowedError' || error.name === 'SecurityError') throw error;
+    }
     const devices = await listAudioInputDevices();
     window.api?.log?.(`[Audio] ${contextLabel}: inputs=${formatAudioInputDevices(devices)}`);
 
@@ -175,11 +182,7 @@ async function openMicStream(contextLabel) {
 
     const candidates = [];
     const seenIds = new Set();
-    const defaultDevice = devices.find((device) => device.deviceId === 'default');
-    if (defaultDevice) {
-        candidates.push(defaultDevice);
-        seenIds.add(defaultDevice.deviceId);
-    }
+    seenIds.add('default');
 
     for (const device of devices) {
         if (!seenIds.has(device.deviceId)) {
@@ -196,9 +199,7 @@ async function openMicStream(contextLabel) {
 
         try {
             const stream = await navigator.mediaDevices.getUserMedia({ audio: constraints });
-            if (index > 0) {
-                notifyRecorderWarning(`Preferred microphone was unavailable. Using ${candidate.label || 'another input'} instead.`);
-            }
+            notifyRecorderWarning(`Preferred microphone was unavailable. Using ${candidate.label || 'another input'} instead.`);
             return stream;
         } catch (error) {
             lastError = error;
@@ -273,10 +274,14 @@ function emitSegment(audio) {
     }
 
     const audioSeconds = audio.length / SAMPLE_RATE;
-    if (!activeSegmentSawSpeech || audioSeconds < MIN_SEGMENT_SECONDS) {
-        return false;
-    }
+    if (!activeSegmentSawSpeech) return false;
 
+    // Don't drop the last syllable just because it followed a rolling boundary.
+    if (audioSeconds < MIN_SEGMENT_SECONDS) {
+        const padded = new Float32Array(MIN_SEGMENT_SECONDS * SAMPLE_RATE);
+        padded.set(audio);
+        audio = padded;
+    }
     const wavBuffer = encodeWAV(audio, SAMPLE_RATE);
     const sequence = currentSequence;
     currentSequence += 1;
@@ -346,8 +351,8 @@ export async function initVAD() {
         startOnLoad: false,
         baseAssetPath: basePath,
         onnxWASMBasePath: basePath,
-        getStream: () => openMicStream('Opening microphone stream'),
-        resumeStream: () => openMicStream('Resuming microphone stream'),
+        getStream: async () => (activeStream = await openMicStream('Opening microphone stream')),
+        resumeStream: async () => (activeStream = await openMicStream('Resuming microphone stream')),
         pauseStream: async (stream) => {
             stream.getTracks().forEach((track) => track.stop());
         },
@@ -407,15 +412,25 @@ export async function startListening(sessionId) {
     isListening = true;
     notifyAudioLevelListeners(buildVisualizerLevels(null));
     notifyRecorderWarning('');
-    await vad.start();
-    return true;
+    try {
+        await vad.start();
+        if (!vad.listening) throw new Error('Microphone did not start.');
+        return true;
+    } catch (error) {
+        isListening = false;
+        activeStream?.getTracks().forEach(track => track.stop());
+        activeStream = null;
+        vad = null;
+        await initVAD();
+        throw error;
+    }
 }
 
 export function isVADReady() {
     return !!vad;
 }
 
-export function stopListening(sessionId = currentSessionId) {
+export async function stopListening(sessionId = currentSessionId) {
     if (!vad) {
         return false;
     }
@@ -423,7 +438,12 @@ export function stopListening(sessionId = currentSessionId) {
     const finalSessionId = sessionId ?? currentSessionId;
     isListening = false;
     notifyAudioLevelListeners(buildVisualizerLevels(null));
-    vad.pause();
+    try {
+        await vad.pause();
+    } finally {
+        activeStream?.getTracks().forEach(track => track.stop());
+        activeStream = null;
+    }
 
     const didFlush = flushActiveSegment('manual-stop');
     currentSessionId = null;
