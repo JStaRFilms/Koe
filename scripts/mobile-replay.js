@@ -10,7 +10,12 @@ const native = `
   const s = window.sim;
   const recorder = {
     uri: null, prepareToRecordAsync: async () => {},
-    record() { s.opens++; s.listening = true; this.uri = 'file:///cache/Audio/recording-' + s.opens + '.m4a'; },
+    record() {
+      s.opens++; s.listening = true;
+      s.duration = s.nextDuration ?? 620;
+      s.nextDuration = null;
+      this.uri = 'file:///cache/Audio/recording-' + s.opens + '.m4a';
+    },
     stop: async () => { s.listening = false; },
     getStatus() { return { durationMillis: s.duration ?? 620, isRecording: s.listening, url: this.uri }; }
   };
@@ -118,7 +123,18 @@ async function replay() {
         assert.equal(result.sends, 5);
         assert.equal(result.storage.koe_mobile_retry_state_v1, undefined);
         assert.equal(new Set(result.deleted).size, 4);
-        console.log('PASS: permission, short take, polished + verbatim copy, interruption, remount, offline + storage failure, retry, verbatim stop, cancel, audio cleanup');
+        await page.evaluate(() => { window.sim.nextDuration = 30100; });
+        await click('TAP TO RECORD');
+        await page.waitForFunction(() => window.sim.storage.koe_mobile_retry_state_v1 && window.sim.listening);
+        await see('STOP AND COPY');
+        assert.equal((await state()).sends, result.sends);
+        await click('STOP · VERBATIM');
+        await see('Transcript copied');
+        const rolled = await state();
+        assert.equal(rolled.sends, result.sends + 2);
+        assert.equal(rolled.storage.koe_mobile_retry_state_v1, undefined);
+        assert.equal(rolled.clipboard, 'send the cut on friday send the cut on friday');
+        console.log('PASS: permission, short take, polished + verbatim copy, interruption, remount, offline + storage failure, retry, verbatim stop, cancel, audio cleanup, rolling checkpoint');
     } finally {
         await browser.close();
     }
