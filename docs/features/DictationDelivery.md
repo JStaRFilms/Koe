@@ -30,7 +30,7 @@ The replay fixes mic readiness, transcription (230 ms short, 190 ms remaining on
 
 **Separate capture measurement:** the built renderer, actual Silero model and packaged audio worklet ran against Chromium's fake mic. Renderer toggle → ready took **960.8 / 1644.1** immediately after navigation vs **73.6 / 103.7** on the next start (20 each). No real mic, global shortcut, IPC transit or network. The worklet was loaded from the packaged bytes via a blob for the offline harness. Cold start remains noticeable.
 
-**Live measurements:** none collected. With a configured app, `[DictationTiming]` in the local main log reports the last 100 completed takes, first start vs subsequent starts, short (<10 s) vs long. `readyMs` ends at the VAD-ready IPC; `firstTextMs` ends at the first non-empty ordered preview (zero if already available). `pasteMs` and `copyMs` are separate. Timings contain no audio, transcript, device or target identifiers. Failed/empty takes and retries aren't latency samples.
+**Live measurements:** none collected. With a configured app, `[DictationTiming]` in the local main log reports the last 100 completed takes, first start vs subsequent starts, short (<10 s) vs long. `readyMs` ends at the VAD-ready IPC; `firstTextMs` ends when the first non-empty ordered text is available in the main process (zero if already available). Only previews received while recording are shown; this is not a screen paint measurement. `pasteMs` and `copyMs` are separate. Timings contain no audio, transcript, device or target identifiers. Failed/empty takes and retries aren't latency samples.
 
 ## Verification
 
@@ -38,7 +38,7 @@ From the project root, install the locked workspace, build core and run:
 
 ```sh
 pnpm build:core
-node --test scripts/dictation.test.js
+node --test scripts/dictation.test.js scripts/shortcuts.test.js
 pnpm exec vite build
 pnpm exec electron-builder --win --dir --publish never
 pnpm verify:desktop-package
@@ -52,9 +52,9 @@ node scripts/bench-dictation.js
 node scripts/bench-dictation.js --verbatim
 ```
 
-For the optional offline render and capture checks, provide `playwright-core` (tested with 1.58.2) via `NODE_PATH` and set `CHROME_PATH` to a local Chromium executable. Run `node scripts/bench-capture.js` and `node scripts/mobile-replay.js`. Set `EVIDENCE_DIR` for mobile screenshots. The replay drives the real screen, recorder controller, pipeline and retry serialization on React Native Web with simulated OS, secure store, clipboard, history and provider edges. It covers denial, a 620 ms take, both copy actions, app backgrounding, remount, offline failure, retry, verbatim stop, cancellation and file cleanup. It doesn't test hardware, real secure storage limits, OS audio interruptions or transcription accuracy.
+For the optional offline render and capture checks, provide `playwright-core` (tested with 1.58.2) via `NODE_PATH` and set `CHROME_PATH` to a local Chromium executable. Run `node scripts/bench-capture.js` and `node scripts/mobile-replay.js`. Set `EVIDENCE_DIR` for mobile screenshots. The replay drives the real screen, recorder controller, pipeline and retry serialization on React Native Web with simulated OS, secure store, clipboard, history and provider edges. It covers denial, a 620 ms take, both copy actions, app backgrounding, remount, simultaneous processing and storage failure, retry, verbatim stop, cancellation, file cleanup and a 30-second rotation with an ordered final tail. It doesn't test hardware, real secure storage limits, OS audio interruptions or transcription accuracy.
 
-**Build results:** the unpacked Windows x64 app passed `verify:desktop-package`. Mobile TypeScript, lint, the offline Expo version check, Android prebuild and both Hermes exports passed. The generated Android manifest includes `RECORD_AUDIO` and no background microphone or notification permission. These are JS bundles, not installable mobile builds. The first native Android debug attempt failed on corrupt cached Maven POMs; the isolated Gradle cache got past those plugins but no APK was verified before handoff. No physical device, iOS native build, macOS/Linux automation, real recording or external provider was used.
+**Build results:** the unpacked Windows x64 app passed `verify:desktop-package`. Mobile TypeScript, lint, the offline Expo version check, Android prebuild and both Hermes exports passed. The generated Android manifest includes `RECORD_AUDIO` and no background microphone or notification permission. These are JS bundles, not installable mobile builds. Native debug APK **not built**. A worktree-local Gradle cache bypassed corrupt shared Maven POMs. Short staging adapted from the keyboard branch got past the initial prefab launch, but the Android SDK's Ninja rejected a 261-character `libfbjni.so` path in the isolated cache. Native verification still needs a short checkout and Gradle cache path, or a Linux/macOS build host. No physical device, iOS native build, macOS/Linux automation, real recording or external provider was used.
 
 ## Renders
 
