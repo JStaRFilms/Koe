@@ -776,6 +776,7 @@ export class SettingsPanel {
         const modifier = this.isMacPlatform() ? 'Command' : 'CommandOrControl';
 
         this.renderShortcutSequence(this.shortcutRecordToggle, activeHotkey.split('+'));
+        this.renderShortcutSequence(document.getElementById('shortcut-verbatim'), ['CommandOrControl', 'Shift', 'Enter']);
         this.renderShortcutSequence(this.shortcutRetryLast, ['CommandOrControl', 'Shift', ',']);
         this.renderShortcutSequence(this.shortcutSettingsTabs, [
             [modifier, '1'],

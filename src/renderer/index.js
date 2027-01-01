@@ -4,7 +4,6 @@ import { PillUI } from './components/pill-ui.js';
 let isRecording = false;
 let activeSessionId = 0;
 let pill;
-let vadInitFailed = false;
 
 function formatRetryShortcut() {
     const isMac = /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent || '');
@@ -134,36 +133,43 @@ async function init() {
 
     window.api.log('Renderer initialized in pill mode.');
 
-    try {
-        await initVAD();
-    } catch (e) {
-        vadInitFailed = true;
-        window.api.log(`VAD init error: ${e.message}`);
-    }
+    const initializing = initVAD().catch(e => window.api.log(`VAD init error: ${e.message}`));
 
     window.api.onAnimateIn(() => {
         pill.animateIn();
     });
 
-    window.api.onRecordingToggle(async (payload) => {
+    // A stop arriving while permission is pending must still close the resulting stream.
+    let transitions = Promise.resolve();
+    window.api.onRecordingToggle(payload => {
+        transitions = transitions.then(() => applyToggle(payload)).catch(error => {
+            window.api.log(`Audio transition failed: ${error.message}`);
+        });
+    });
+
+    async function applyToggle(payload) {
         const recordingPayload = normalizeRecordingPayload(payload);
 
         if (recordingPayload.isRecording) {
-            if (vadInitFailed || !isVADReady()) {
+            activeSessionId = recordingPayload.sessionId;
+            pill.beginSession(activeSessionId);
+            pill.setProcessingStatus('Starting mic', 0, activeSessionId);
+            await initializing;
+            if (!isVADReady()) {
+                window.api.notifyRecorderState(activeSessionId, false);
                 isRecording = false;
                 pill.setError('Audio Not Ready', recordingPayload.sessionId);
                 window.api.log('Recording attempted but VAD was not ready.');
                 return;
             }
 
-            activeSessionId = recordingPayload.sessionId;
-            isRecording = true;
-            pill.beginSession(activeSessionId);
-            pill.setState('recording');
-
             try {
                 await startListening(activeSessionId);
+                window.api.notifyRecorderState(activeSessionId, true);
+                isRecording = true;
+                pill.setState('recording');
             } catch (err) {
+                window.api.notifyRecorderState(activeSessionId, false);
                 isRecording = false;
                 pill.setError(getErrorLabel(err.message), activeSessionId);
                 window.api.log(`Start recording error: ${err.message}`);
@@ -179,7 +185,7 @@ async function init() {
             pill.setProcessingStatus('Finalizing', 18, recordingPayload.sessionId);
 
             try {
-                const didCaptureAudio = stopListening(recordingPayload.sessionId);
+                const didCaptureAudio = await stopListening(recordingPayload.sessionId);
                 if (!didCaptureAudio) {
                     pill.hideWithMessage('Nothing captured', recordingPayload.sessionId);
                 }
@@ -190,11 +196,11 @@ async function init() {
         }
 
         window.api.log(`Recording toggled: ${recordingPayload.isRecording} (session ${recordingPayload.sessionId})`);
-    });
+    }
 
     if (window.api.onTranscriptionPreview) {
         window.api.onTranscriptionPreview((payload) => {
-            if (!payload || payload.sessionId !== activeSessionId || !isRecording) {
+            if (!isRecording || !payload?.text || payload.sessionId !== activeSessionId) {
                 return;
             }
 
@@ -293,7 +299,7 @@ async function init() {
             }
 
             if (completion.text) {
-                pill.showDoneAndHide(completion.sessionId);
+                pill.showDoneAndHide(completion.sessionId, payload?.pasted !== false);
             } else {
                 pill.hideWithMessage('Done', completion.sessionId);
             }

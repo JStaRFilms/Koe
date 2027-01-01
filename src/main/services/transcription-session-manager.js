@@ -8,7 +8,10 @@ const { Worker } = require('worker_threads');
 const { CHANNELS } = require('../../shared/constants');
 const { getSettings } = require('./settings');
 const accountClient = require('./account-client');
-const { autoPaste, writeToClipboard } = require('./clipboard');
+const { autoPaste } = require('./clipboard');
+const { getCapture } = require('./recording-state');
+const { summarize } = require('./dictation-timing');
+const windowsPaste = require('./windows-paste');
 const historyService = require('./history');
 const rateLimiter = require('./rate-limiter');
 const pendingRetryService = require('./pending-retry');
@@ -28,6 +31,11 @@ class TranscriptionSessionManager {
             onPreview: (payload) => this.sendPreview(payload),
             onProcessSegment: (payload) => {
                 this.ensureWorker();
+                const capture = getCapture(payload.sessionId);
+                if (capture && capture.timing.stopped == null) {
+                    // A rolling chunk isn't a complete take. Polish only the joined text.
+                    payload.options = { ...payload.options, enhanceText: false };
+                }
                 this.worker.postMessage({
                     type: 'process-segment',
                     payload
@@ -55,6 +63,8 @@ class TranscriptionSessionManager {
 
     init(mainWindow) {
         this.mainWindow = mainWindow;
+        this.timings = [];
+        if (process.platform === 'win32') windowsPaste.warm();
         this.ensureWorker();
     }
 
@@ -86,6 +96,7 @@ class TranscriptionSessionManager {
     }
 
     shutdown() {
+        windowsPaste.close();
         if (this.worker) {
             this.worker.terminate().catch(() => {});
             this.worker = null;
@@ -121,6 +132,7 @@ class TranscriptionSessionManager {
     }
 
     sendPreview(payload) {
+        if (payload.text) getCapture(payload.sessionId)?.timing.text();
         if (!this.mainWindow || this.mainWindow.isDestroyed()) {
             return;
         }
@@ -145,6 +157,7 @@ class TranscriptionSessionManager {
         const stats = rateLimiter.getUsageStats();
         try {
             const accountState = await accountClient.getAccountState();
+            if (!this.mainWindow || this.mainWindow.isDestroyed()) return;
             this.mainWindow.webContents.send(CHANNELS.USAGE_STATS, {
                 ...stats,
                 accountManagedUsage: accountState?.capabilities?.managed?.usage || null,
@@ -152,6 +165,7 @@ class TranscriptionSessionManager {
                 accountAuthenticated: accountState?.authenticated === true
             });
         } catch (_error) {
+            if (!this.mainWindow || this.mainWindow.isDestroyed()) return;
             this.mainWindow.webContents.send(CHANNELS.USAGE_STATS, stats);
         }
     }
@@ -159,6 +173,9 @@ class TranscriptionSessionManager {
     async handleSegment(audioData) {
         const settings = getSettings();
         const session = this.getOrCreateSession(audioData.sessionId, settings);
+        // The managed provider can polish the first segment in the same request.
+        // Apply the stop choice before the worker receives a structured clone.
+        if (getCapture(audioData.sessionId)?.verbatim) session.settings.enhanceText = false;
         await this.coordinator.addSegment(session, audioData);
     }
 
@@ -174,6 +191,7 @@ class TranscriptionSessionManager {
             return;
         }
 
+        if (getCapture(sessionId)?.verbatim) session.settings.enhanceText = false;
         session.stopRequested = true;
         await this.coordinator.flushReadySegments(session);
         await this.coordinator.updatePostStopState(session);
@@ -255,6 +273,19 @@ class TranscriptionSessionManager {
 
     // Refinement moved to @koe/core coordinator
 
+    async deliver(session, text) {
+        const capture = getCapture(session.sessionId);
+        if (!capture && !session.retrying) return false; // A newer take owns the clipboard.
+        const target = session.retrying ? session.retryTarget : capture?.target;
+        const pasted = await autoPaste(text, session.settings.autoPaste ? target : null);
+        if (capture && !session.retrying) {
+            this.timings.push(capture.timing.finish(pasted));
+            if (this.timings.length > 100) this.timings.shift();
+            logger.info('[DictationTiming]', JSON.stringify(summarize(this.timings)));
+        }
+        return pasted;
+    }
+
     async finalizeSuccessfulSession(session, refinedText, isEnhanced = true) {
         if (session.finalized) {
             return;
@@ -264,10 +295,7 @@ class TranscriptionSessionManager {
         const rawText = session.finalRawText || joinTranscriptParts(session.committedRawParts);
         const outputText = String(refinedText || '').trim() || rawText;
 
-        writeToClipboard(outputText);
-        if (session.settings.autoPaste) {
-            await autoPaste(outputText);
-        }
+        const pasted = await this.deliver(session, outputText);
 
         historyService.addHistoryEntry({
             rawText,
@@ -277,14 +305,15 @@ class TranscriptionSessionManager {
             source: 'transcription'
         });
 
-        pendingRetryService.clearPendingRetry();
-        await this.sendUsageStats();
+        pendingRetryService.clearPendingRetry(session.sessionId);
+        void this.sendUsageStats();
         this.sendPreview({
             sessionId: session.sessionId,
             text: ''
         });
         this.sendComplete({
             text: outputText,
+            pasted,
             sessionId: session.sessionId
         });
         this.coordinator.deleteSession(session.sessionId);
@@ -299,7 +328,7 @@ class TranscriptionSessionManager {
         const rawText = session.finalRawText || joinTranscriptParts(session.committedRawParts);
 
         if (!rawText) {
-            pendingRetryService.clearPendingRetry();
+            pendingRetryService.clearPendingRetry(session.sessionId);
             this.sendPreview({
                 sessionId: session.sessionId,
                 text: ''
@@ -315,10 +344,7 @@ class TranscriptionSessionManager {
             return;
         }
 
-        writeToClipboard(rawText);
-        if (session.settings.autoPaste) {
-            await autoPaste(rawText);
-        }
+        const pasted = await this.deliver(session, rawText);
 
         historyService.addHistoryEntry({
             rawText,
@@ -328,8 +354,8 @@ class TranscriptionSessionManager {
             source: 'transcription'
         });
 
-        pendingRetryService.clearPendingRetry();
-        await this.sendUsageStats();
+        pendingRetryService.clearPendingRetry(session.sessionId);
+        void this.sendUsageStats();
         this.sendPreview({
             sessionId: session.sessionId,
             text: ''
@@ -338,7 +364,7 @@ class TranscriptionSessionManager {
             sessionId: session.sessionId,
             stage: 'error',
             error: errorMessage,
-            detail: 'Raw transcript pasted. Final session retry is available.',
+            detail: pasted ? 'Raw transcript pasted. Retry available.' : 'Raw transcript copied. Retry available.',
             retryAvailable: true,
             lingerMs: 6500
         });
@@ -495,6 +521,8 @@ class TranscriptionSessionManager {
     }
 
     async retrySession(session, options = {}) {
+        session.retrying = true;
+        session.retryTarget = options.target;
         const failedSegments = Array.from(session.segments.keys())
             .sort((left, right) => left - right)
             .map((sequence) => session.segments.get(sequence))
@@ -517,7 +545,7 @@ class TranscriptionSessionManager {
                     .map((segment) => segment.sequence)
                     .join(', ')}. Falling back to transcript history.`
             );
-            pendingRetryService.clearPendingRetry();
+            pendingRetryService.clearPendingRetry(session.sessionId);
             this.coordinator.deleteSession(session.sessionId);
             return false;
         }

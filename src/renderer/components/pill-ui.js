@@ -386,7 +386,7 @@ export class PillUI {
         }
     }
 
-    showDoneAndHide(sessionId = this.sessionId) {
+    showDoneAndHide(sessionId = this.sessionId, pasted = true) {
         if (!this.isCurrentSession(sessionId)) {
             return;
         }
@@ -394,6 +394,10 @@ export class PillUI {
         this.clearPendingTransitions();
         this.setProgress(100);
         this.setState('done');
+        if (!pasted) {
+            this.status.textContent = 'Copied';
+            this.setDetail('Paste when ready');
+        }
 
         this.hideTimeout = setTimeout(() => {
             this.animateOut(sessionId);

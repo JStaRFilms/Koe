@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { AppState, Platform } from 'react-native';
+import { useFocusEffect } from 'expo-router';
 import { useAudioRecorder, useAudioRecorderState, type RecordingStatus } from 'expo-audio';
 import * as Clipboard from 'expo-clipboard';
 import * as Haptics from 'expo-haptics';
@@ -18,7 +19,6 @@ import {
   getRetryAudioUris,
   loadRetryState,
   loadUsageTracker,
-  markRetryStateInterrupted,
   saveRetryState,
   saveUsageTracker,
   type PersistedRetryState,
@@ -36,6 +36,7 @@ export interface PipelineStatus {
   rawTranscript?: string;
   refinedTranscript?: string;
   error?: string;
+  permissionBlocked?: boolean;
   progress?: number;
 }
 
@@ -54,7 +55,6 @@ interface ImportedAudioAsset extends MobileAudioUploadSource {
 const CHUNK_MIN_DURATION_MS = 10_000;
 const CHUNK_HARD_CAP_MS = 30_000;
 const PAUSE_CLOSE_MS = 1_200;
-const MIN_CHUNK_DURATION_MS = 900;
 const SPEECH_ACTIVITY_THRESHOLD = 0.12;
 const VOICE_BAR_COUNT = 8;
 const VOICE_BAR_WEIGHTS = [0.36, 0.54, 0.78, 1, 1, 0.78, 0.54, 0.36];
@@ -174,15 +174,12 @@ function resolveRetryAudioInput(state: PersistedRetryState, audioUri: string): s
   };
 }
 
-function isImportedAudioUri(uri: string) {
-  return uri.includes(`/${IMPORT_DIRECTORY_NAME}/`);
-}
-
-function deleteImportedAudioFiles(audioUris: string[]) {
+function deleteLocalAudio(audioUris: string[]) {
   for (const uri of audioUris) {
-    if (!uri || !isImportedAudioUri(uri)) {
-      continue;
-    }
+    if (Platform.OS === 'web') continue;
+    const imports = new Directory(Paths.document, IMPORT_DIRECTORY_NAME);
+    const recording = uri.startsWith(Paths.cache.uri) && /\/recording-[\w-]+\.m4a$/i.test(uri);
+    if (!recording && !uri.startsWith(imports.uri.replace(/\/?$/, '/'))) continue;
 
     try {
       const file = new ExpoFile(uri);
@@ -250,9 +247,12 @@ export function useRecordingPipeline() {
   const activeSessionRef = useRef<ActiveRecordingSession | null>(null);
   const stopRequestedRef = useRef(false);
   const appStateRef = useRef(AppState.currentState);
+  const focusedRef = useRef(true);
+  const [hydrated, setHydrated] = useState(false);
   const chunkHasSpeechRef = useRef(false);
   const lastSpeechAtRef = useRef<number | null>(null);
   const rotationGuardRef = useRef(false);
+  const wasRecordingRef = useRef(false);
 
   const setStatus = useCallback((next: PipelineStatus) => {
     statusRef.current = next;
@@ -274,7 +274,7 @@ export function useRecordingPipeline() {
   const scheduleReturnToIdle = useCallback(() => {
     clearResetTimer();
     resetTimerRef.current = setTimeout(() => {
-      if (statusRef.current.stage === 'copied' || statusRef.current.stage === 'empty') {
+      if (statusRef.current.stage === 'empty') {
         setStatus({
           stage: 'idle',
           label: 'Ready to record',
@@ -288,7 +288,7 @@ export function useRecordingPipeline() {
     setHasPendingRetry(true);
     setStatus({
       stage: 'error',
-      label: retryState.interrupted ? 'Saved audio interrupted' : 'Saved audio needs retry',
+      label: retryState.interrupted ? 'Recording interrupted' : 'Saved take ready to retry',
       error:
         retryState.lastError ??
         'Your previous audio was preserved locally. Retry it before starting a new session.',
@@ -307,29 +307,28 @@ export function useRecordingPipeline() {
       }
 
       setUsageStats(tracker.getStats());
+      setHydrated(true);
 
       if (retryState) {
         hydrateRetryBanner(retryState);
       }
     };
 
-    void loadState();
+    void loadState().catch(() => {
+      if (!cancelled) setStatus({ stage: 'error', label: 'Storage unavailable', error: 'Reopen Koe to check for saved audio.' });
+    });
 
     return () => {
       cancelled = true;
       clearResetTimer();
       resetChunkTracking();
     };
-  }, [clearResetTimer, hydrateRetryBanner, resetChunkTracking]);
+  }, [clearResetTimer, hydrateRetryBanner, resetChunkTracking, setStatus]);
 
   useEffect(() => {
     const activeSession = activeSessionRef.current;
 
     if (!recorderState.isRecording) {
-      if (activeSession && statusRef.current.stage === 'recording' && !stopRequestedRef.current) {
-        setSessionDurationMillis(activeSession.totalDurationMillis);
-        return;
-      }
 
       setVoiceLevels(Array.from({ length: VOICE_BAR_COUNT }, () => 0));
       return;
@@ -356,36 +355,46 @@ export function useRecordingPipeline() {
     }
 
     try {
-      const completed = await stopRecorder(recorder);
-
-      if (completed.uri && completed.durationMillis >= MIN_CHUNK_DURATION_MS) {
-        activeSession.chunkUris.push(completed.uri);
-        activeSession.chunkDurationsMillis.push(completed.durationMillis);
-        activeSession.totalDurationMillis += completed.durationMillis;
-        setSessionDurationMillis(activeSession.totalDurationMillis);
-      }
-
+      const completed = await stopRecorder(recorder, true);
+      if (!completed.uri) throw new Error('The recorder returned no audio.');
+      activeSession.chunkUris.push(completed.uri);
+      activeSession.chunkDurationsMillis.push(completed.durationMillis);
+      activeSession.totalDurationMillis += completed.durationMillis;
+      setSessionDurationMillis(activeSession.totalDurationMillis);
       resetChunkTracking();
 
       if (!stopRequestedRef.current) {
         finalRecordingRef.current = { url: null, error: null };
-        await startRecorder(recorder);
+        await startRecorder(recorder, true);
       }
     } catch (error) {
+      if (stopRequestedRef.current) return;
+      await cancelRecorder(recorder).catch(() => {});
       activeSessionRef.current = null;
-      stopRequestedRef.current = false;
       rotationGuardRef.current = false;
       resetChunkTracking();
       setIsSessionRecording(false);
-      setSessionDurationMillis(0);
-      setStatus({
-        stage: 'error',
-        label: 'Recording interrupted',
-        error: getErrorMessage(error),
-        progress: 0,
-      });
+      if (activeSession.chunkUris.length) {
+        const saved = buildRetryState(activeSession.sessionId, activeSession.chunkUris,
+          activeSession.totalDurationMillis, activeSession.createdAt, activeSession.chunkDurationsMillis);
+        saved.interrupted = true;
+        saved.lastError = 'Recording interrupted. Only completed parts are available.';
+        hydrateRetryBanner(saved);
+        await saveRetryState(saved).catch(() => {});
+      } else {
+        setStatus({ stage: 'error', label: 'Recording interrupted', error: getErrorMessage(error) });
+      }
+      return;
     }
-  }, [recorder, resetChunkTracking, setStatus]);
+
+    // Restart capture before checkpointing. Stop/cancel wait for this write before replacing it.
+    const checkpoint = buildRetryState(activeSession.sessionId, activeSession.chunkUris,
+      activeSession.totalDurationMillis, activeSession.createdAt, activeSession.chunkDurationsMillis);
+    // Only a later launch reads this checkpoint, if stop/cancel never replaced it.
+    checkpoint.interrupted = true;
+    checkpoint.lastError = 'Only completed parts were recovered. Transcribe them or discard this take.';
+    await saveRetryState(checkpoint).catch(() => {});
+  }, [hydrateRetryBanner, recorder, resetChunkTracking, setStatus]);
 
   useEffect(() => {
     if (
@@ -423,45 +432,6 @@ export function useRecordingPipeline() {
     void rotationPromiseRef.current;
   }, [recorderState.durationMillis, recorderState.isRecording, rotateActiveChunk]);
 
-  useEffect(() => {
-    const subscription = AppState.addEventListener('change', (nextAppState) => {
-      const previousAppState = appStateRef.current;
-      appStateRef.current = nextAppState;
-
-      if (nextAppState !== 'active' && statusRef.current.stage === 'processing' && retryStateRef.current) {
-        void markRetryStateInterrupted();
-      }
-
-      if (
-        previousAppState !== 'active' &&
-        nextAppState === 'active' &&
-        statusRef.current.stage === 'recording' &&
-        (!recorderState.isRecording || recorderState.mediaServicesDidReset)
-      ) {
-        resetChunkTracking();
-        stopRequestedRef.current = false;
-        activeSessionRef.current = null;
-        setIsSessionRecording(false);
-        setSessionDurationMillis(0);
-        setStatus({
-          stage: 'error',
-          label: 'Recording interrupted',
-          error: 'The OS interrupted recording before it could finish. Please record that thought again.',
-          progress: 0,
-        });
-      }
-    });
-
-    return () => {
-      subscription.remove();
-    };
-  }, [
-    recorderState.isRecording,
-    recorderState.mediaServicesDidReset,
-    resetChunkTracking,
-    setStatus,
-  ]);
-
   const persistUsage = useCallback(async (durationMillis: number) => {
     const tracker = await loadUsageTracker();
     tracker.recordRequest(Math.max(1, Math.round(durationMillis / 1000)));
@@ -471,11 +441,9 @@ export function useRecordingPipeline() {
 
   const finalizeSuccess = useCallback(
     async (rawText: string, finalText: string, durationMillis: number, cleanupAudioUris: string[] = [], showBoth = false) => {
-      await Clipboard.setStringAsync(finalText);
+      const copied = await Clipboard.setStringAsync(finalText);
+      if (!copied) throw new Error('Clipboard unavailable. Retry to copy the saved text.');
       await persistUsage(durationMillis);
-      deleteImportedAudioFiles(cleanupAudioUris);
-      await clearRetryState();
-
       await addToHistory({
         id: `mobile-${Date.now()}`,
         timestamp: Date.now(),
@@ -483,6 +451,8 @@ export function useRecordingPipeline() {
         refinedText: finalText !== rawText ? finalText : null,
         durationMillis,
       });
+      await clearRetryState();
+      deleteLocalAudio(cleanupAudioUris);
 
       retryStateRef.current = null;
       activeSessionRef.current = null;
@@ -497,17 +467,16 @@ export function useRecordingPipeline() {
 
       setStatus({
         stage: 'copied',
-        label: showBoth && finalText !== rawText ? 'Raw + refined copied' : 'Copied to clipboard',
-        transcript: showBoth && finalText !== rawText ? `Raw:\n${rawText}\n\nRefined:\n${finalText}` : finalText,
+        label: showBoth && finalText !== rawText ? 'Polished text copied' : 'Transcript copied',
+        transcript: finalText,
         rawTranscript: rawText,
         refinedTranscript: finalText !== rawText ? finalText : undefined,
         progress: 100,
       });
       setSessionDurationMillis(0);
       setIsSessionRecording(false);
-      scheduleReturnToIdle();
     },
-    [persistUsage, scheduleReturnToIdle, setStatus]
+    [persistUsage, setStatus]
   );
 
   const processRetryState = useCallback(
@@ -528,9 +497,10 @@ export function useRecordingPipeline() {
 
       retryStateRef.current = currentRetryState;
       setHasPendingRetry(true);
-      await saveRetryState(currentRetryState);
+      setStatus({ stage: 'processing', label: 'Preparing audio…', progress: 6 });
 
       try {
+        await saveRetryState(currentRetryState);
         const settings = await loadAppSettings();
         const shouldEnhance = currentRetryState.enhanceText ?? settings.enhanceText;
         const apiKey = (await getGroqApiKey()) || '';
@@ -588,6 +558,7 @@ export function useRecordingPipeline() {
           };
           retryStateRef.current = currentRetryState;
           await saveRetryState(currentRetryState);
+          deleteLocalAudio([audioUri]);
 
           setStatus({
             stage: 'processing',
@@ -606,7 +577,7 @@ export function useRecordingPipeline() {
         }
 
         if (!rawText.trim()) {
-          deleteImportedAudioFiles(cleanupAudioUris);
+          deleteLocalAudio(cleanupAudioUris);
           await clearRetryState();
           retryStateRef.current = null;
           setHasPendingRetry(false);
@@ -635,7 +606,7 @@ export function useRecordingPipeline() {
             })
           : rawText;
 
-        await finalizeSuccess(rawText, refinedText, currentRetryState.durationMillis, cleanupAudioUris, shouldEnhance);
+        await finalizeSuccess(rawText, refinedText.trim() || rawText, currentRetryState.durationMillis, cleanupAudioUris, shouldEnhance);
       } catch (error) {
         const message = getErrorMessage(error);
         const failedState: PersistedRetryState = {
@@ -650,12 +621,14 @@ export function useRecordingPipeline() {
 
         retryStateRef.current = failedState;
         setHasPendingRetry(true);
-        await saveRetryState(failedState);
+        await saveRetryState(failedState).catch(() => {
+          failedState.lastError = `${message} Storage unavailable. Retry before closing Koe.`;
+        });
 
         setStatus({
           stage: 'error',
           label: 'Processing failed',
-          error: message,
+          error: failedState.lastError ?? message,
           transcript: failedState.rawText ?? undefined,
           progress: 0,
         });
@@ -678,29 +651,34 @@ export function useRecordingPipeline() {
       return;
     }
 
-    const [apiKey, accountSession] = await Promise.all([getGroqApiKey(), getAccountSession()]);
-    if (!accountSession?.token && !apiKey?.trim()) {
-      setStatus({
-        stage: 'error',
-        label: 'Sign in or save a key',
-        error: 'Sign in for managed/account processing, or save a local Groq key in Settings.',
-        progress: 0,
-      });
-      return;
-    }
-
-    const permission = await requestMicrophonePermission();
-    if (!permission.granted) {
-      setStatus({
-        stage: 'error',
-        label: 'Microphone blocked',
-        error: 'Microphone permission is required to capture audio on mobile.',
-        progress: 0,
-      });
-      return;
-    }
-
+    if (!hydrated || statusRef.current.stage === 'processing' || activeSessionRef.current) return;
+    setStatus({ stage: 'processing', label: 'Starting microphone…' });
     try {
+      const [apiKey, accountSession] = await Promise.all([getGroqApiKey(), getAccountSession()]);
+      if (!accountSession?.token && !apiKey?.trim()) {
+        setStatus({
+          stage: 'error',
+          label: 'Sign in or save a key',
+          error: 'Sign in for managed/account processing, or save a local Groq key in Settings.',
+        });
+        return;
+      }
+
+      const permission = await requestMicrophonePermission();
+      if (!permission.granted) {
+        setStatus({
+          stage: 'error',
+          label: 'Microphone blocked',
+          permissionBlocked: !permission.canAskAgain,
+          error: 'Allow microphone access to record your voice.',
+        });
+        return;
+      }
+      if (!focusedRef.current || appStateRef.current === 'background') {
+        setStatus({ stage: 'idle', label: 'Ready to record' });
+        return;
+      }
+
       stopRequestedRef.current = false;
       activeSessionRef.current = {
         sessionId: `mobile-${Date.now()}`,
@@ -713,15 +691,10 @@ export function useRecordingPipeline() {
       rotationGuardRef.current = false;
       resetChunkTracking();
       setSessionDurationMillis(0);
-      setIsSessionRecording(true);
-
       await startRecorder(recorder);
-
-      try {
-        await Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
-      } catch {
-        // Optional.
-      }
+      wasRecordingRef.current = false;
+      setIsSessionRecording(true);
+      void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium).catch(() => {});
 
       setStatus({
         stage: 'recording',
@@ -741,7 +714,7 @@ export function useRecordingPipeline() {
         progress: 0,
       });
     }
-  }, [clearResetTimer, recorder, resetChunkTracking, setStatus]);
+  }, [clearResetTimer, hydrated, recorder, resetChunkTracking, setStatus]);
 
   const importAudioFile = useCallback(async (enhanceText = true) => {
     clearResetTimer();
@@ -835,7 +808,8 @@ export function useRecordingPipeline() {
     }
   }, [clearResetTimer, processRetryState, resetChunkTracking, setStatus]);
 
-  const stopAndProcess = useCallback(async () => {
+  const stopAndProcess = useCallback(async (mode: 'normal' | 'verbatim' | 'interrupt' = 'normal') => {
+    if (stopRequestedRef.current || statusRef.current.stage !== 'recording') return;
     const activeSession = activeSessionRef.current;
     if (!activeSession) {
       setStatus({
@@ -849,22 +823,21 @@ export function useRecordingPipeline() {
 
     try {
       stopRequestedRef.current = true;
-      setIsSessionRecording(true);
+      setStatus({ stage: 'processing', label: 'Saving recording…' });
+      setIsSessionRecording(false);
 
       if (rotationPromiseRef.current) {
         await rotationPromiseRef.current;
       }
 
       const recorderStatus = recorder.getStatus();
-      let completed = null as Awaited<ReturnType<typeof stopRecorder>> | null;
+      let completed: Awaited<ReturnType<typeof stopRecorder>>;
 
       try {
         completed = await stopRecorder(recorder);
       } catch (error) {
-        const fallbackUri = finalRecordingRef.current.url ?? recorderStatus.url;
-        if (!fallbackUri) {
-          throw error;
-        }
+        const fallbackUri = recorder.uri ?? recorderStatus.url ?? finalRecordingRef.current.url;
+        if (!fallbackUri && !activeSession.chunkUris.length) throw error;
 
         completed = {
           uri: fallbackUri,
@@ -875,18 +848,14 @@ export function useRecordingPipeline() {
       const finalUri = completed.uri ?? finalRecordingRef.current.url ?? recorderStatus.url;
       const finalDurationMillis = Math.max(completed.durationMillis, recorderStatus.durationMillis);
 
-      if (finalUri && finalDurationMillis >= MIN_CHUNK_DURATION_MS) {
+      if (finalUri && !activeSession.chunkUris.includes(finalUri) && (finalDurationMillis > 0 || mode === 'interrupt')) {
         activeSession.chunkUris.push(finalUri);
         activeSession.chunkDurationsMillis.push(finalDurationMillis);
         activeSession.totalDurationMillis += finalDurationMillis;
         setSessionDurationMillis(activeSession.totalDurationMillis);
       }
 
-      try {
-        await Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
-      } catch {
-        // Optional.
-      }
+      if (mode !== 'interrupt') void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
 
       activeSessionRef.current = null;
       stopRequestedRef.current = false;
@@ -927,11 +896,20 @@ export function useRecordingPipeline() {
         [...activeSession.chunkDurationsMillis]
       );
 
-      retryStateRef.current = retryState;
-      setHasPendingRetry(true);
-      await saveRetryState(retryState);
+      if (mode === 'verbatim') retryState.enhanceText = false;
+      if (mode === 'interrupt') {
+        retryState.interrupted = true;
+        retryState.lastError = 'Recording stopped. Transcribe the saved audio or discard it.';
+        retryStateRef.current = retryState;
+        setHasPendingRetry(true);
+        await saveRetryState(retryState);
+        hydrateRetryBanner(retryState);
+        return;
+      }
       await processRetryState(retryState);
     } catch (error) {
+      activeSessionRef.current = null;
+      stopRequestedRef.current = false;
       rotationGuardRef.current = false;
       setIsSessionRecording(false);
       setStatus({
@@ -941,9 +919,35 @@ export function useRecordingPipeline() {
         progress: 0,
       });
     }
-  }, [processRetryState, recorder, resetChunkTracking, scheduleReturnToIdle, setStatus]);
+  }, [hydrateRetryBanner, processRetryState, recorder, resetChunkTracking, scheduleReturnToIdle, setStatus]);
+
+  useFocusEffect(useCallback(() => {
+    focusedRef.current = true;
+    return () => {
+      focusedRef.current = false;
+      void stopAndProcess('interrupt');
+    };
+  }, [stopAndProcess]));
+
+  useEffect(() => {
+    const subscription = AppState.addEventListener('change', next => {
+      appStateRef.current = next;
+      if (next !== 'active') void stopAndProcess('interrupt');
+    });
+    return () => subscription.remove();
+  }, [stopAndProcess]);
+
+  useEffect(() => {
+    const unexpectedlyStopped = wasRecordingRef.current && !recorderState.isRecording && !rotationPromiseRef.current;
+    wasRecordingRef.current = status.stage === 'recording' && recorderState.isRecording;
+    if (status.stage === 'recording' && (!focusedRef.current || appStateRef.current === 'background' ||
+      recorderState.mediaServicesDidReset || unexpectedlyStopped)) {
+      void stopAndProcess('interrupt');
+    }
+  }, [status.stage, recorderState.isRecording, recorderState.mediaServicesDidReset, stopAndProcess]);
 
   const retryLastSession = useCallback(async () => {
+    if (statusRef.current.stage === 'processing') return;
     const retryState = retryStateRef.current ?? (await loadRetryState());
     if (!retryState) {
       setHasPendingRetry(false);
@@ -959,8 +963,15 @@ export function useRecordingPipeline() {
 
   const discardRetrySession = useCallback(async () => {
     const retryState = retryStateRef.current ?? (await loadRetryState());
-    deleteImportedAudioFiles(retryState ? getRetryAudioUris(retryState) : []);
-    await clearRetryState();
+    if (statusRef.current.stage === 'processing') return;
+    setStatus({ stage: 'processing', label: 'Discarding saved take…' });
+    try {
+      await clearRetryState();
+    } catch {
+      setStatus({ stage: 'error', label: 'Could not discard', error: 'The saved take is still available.' });
+      return;
+    }
+    deleteLocalAudio(retryState ? getRetryAudioUris(retryState) : []);
     retryStateRef.current = null;
     setHasPendingRetry(false);
     finalRecordingRef.current = { url: null, error: null };
@@ -973,17 +984,23 @@ export function useRecordingPipeline() {
   }, [setStatus]);
 
   const cancelActiveRecording = useCallback(async () => {
+    if (stopRequestedRef.current || !activeSessionRef.current) return;
     stopRequestedRef.current = true;
+    setStatus({ stage: 'processing', label: 'Discarding recording…' });
 
     if (rotationPromiseRef.current) {
       await rotationPromiseRef.current;
     }
 
-    const recorderStatus = recorder.getStatus();
-    if (recorderStatus.isRecording) {
+    try {
       await cancelRecorder(recorder);
+      await clearRetryState();
+    } catch (error) {
+      stopRequestedRef.current = false;
+      setStatus({ stage: 'recording', label: 'Could not cancel', error: getErrorMessage(error) });
+      return;
     }
-
+    deleteLocalAudio([...(activeSessionRef.current?.chunkUris ?? []), ...(recorder.uri ? [recorder.uri] : [])]);
     activeSessionRef.current = null;
     stopRequestedRef.current = false;
     rotationGuardRef.current = false;
@@ -1015,6 +1032,7 @@ export function useRecordingPipeline() {
 
   return {
     status,
+    hydrated,
     usageStats,
     hasPendingRetry,
     isRecording: isSessionRecording,

@@ -94,7 +94,7 @@ async function retryAndPasteTranscript(entryId = null, options = {}) {
         await options.beforePaste(result);
     }
 
-    await autoPaste(result.refinedText);
+    result.pasted = await autoPaste(result.refinedText, getSettings().autoPaste !== false ? options.target : null);
     return result;
 }
 

@@ -1,14 +1,14 @@
-const { Tray, Menu, app, nativeImage, dialog } = require('electron');
+const { Tray, Menu, app, nativeImage, dialog, globalShortcut } = require('electron');
 const { randomUUID } = require('crypto');
 const path = require('path');
 const { CHANNELS } = require('../shared/constants');
 const { createSettingsWindow } = require('./settings-window');
-const { getRecordingState, toggleRecording } = require('./services/recording-state');
+const { getCapture, getRecordingState, toggleRecording } = require('./services/recording-state');
 const { showPillWindow } = require('./services/pill-window');
 const { ensureProcessingReady } = require('./services/processing-readiness');
 const { processAudio } = require('./services/groq');
 const { getSettings } = require('./services/settings');
-const { autoPaste, writeToClipboard } = require('./services/clipboard');
+const { autoPaste, captureTarget } = require('./services/clipboard');
 const historyService = require('./services/history');
 const fs = require('fs');
 
@@ -56,6 +56,7 @@ function sendImportComplete(mainWindow, payload) {
 }
 
 async function importAudioFile(mainWindow) {
+    const target = captureTarget();
     if (!mainWindow || mainWindow.isDestroyed()) {
         return;
     }
@@ -124,10 +125,7 @@ async function importAudioFile(mainWindow) {
             return;
         }
 
-        writeToClipboard(transcript);
-        if (settings.autoPaste !== false) {
-            await autoPaste(transcript);
-        }
+        const pasted = await autoPaste(transcript, settings.autoPaste !== false ? target : null);
         historyService.addHistoryEntry({
             rawText,
             refinedText,
@@ -143,7 +141,7 @@ async function importAudioFile(mainWindow) {
             detail: 'Imported audio transcript copied to clipboard.',
             progress: 96
         });
-        sendImportComplete(mainWindow, { sessionId, text: transcript });
+        sendImportComplete(mainWindow, { sessionId, text: transcript, pasted });
     } catch (error) {
         logger.error('[Tray Import] Audio import failed:', error);
         showPillWindow(mainWindow);
@@ -214,9 +212,7 @@ function updateContextMenu(mainWindow) {
                 }
 
                 const recordingState = toggleRecording();
-                isRecording = recordingState.isRecording;
-                updateContextMenu(mainWindow);
-                tray.setToolTip(isRecording ? 'Koe - Recording' : 'Koe - Ready');
+                setRecordingState(recordingState.isRecording, mainWindow);
 
                 if (mainWindow && !mainWindow.isDestroyed()) {
                     if (isRecording) {
@@ -271,8 +267,27 @@ function updateContextMenu(mainWindow) {
     tray.setContextMenu(contextMenu);
 }
 
+const verbatimKey = 'CommandOrControl+Shift+Enter';
+let ownsVerbatimKey = false;
+
 function setRecordingState(state, mainWindow) {
     isRecording = state;
+    if (state && !ownsVerbatimKey) {
+        ownsVerbatimKey = !globalShortcut.isRegistered(verbatimKey) && globalShortcut.register(verbatimKey, () => {
+            const current = getRecordingState();
+            if (!current.isRecording) return;
+            getCapture(current.sessionId).verbatim = true;
+            const stopped = toggleRecording();
+            setRecordingState(false, mainWindow);
+            mainWindow.webContents.send(CHANNELS.RECORDING_TOGGLED, stopped);
+        });
+        if (!ownsVerbatimKey) {
+            logger.warn(`Verbatim stop shortcut ${verbatimKey} unavailable. Use the recording toggle to stop.`);
+        }
+    } else if (!state && ownsVerbatimKey) {
+        globalShortcut.unregister(verbatimKey);
+        ownsVerbatimKey = false;
+    }
     if (tray) {
         updateContextMenu(mainWindow);
         tray.setToolTip(isRecording ? 'Koe - Recording' : 'Koe - Ready');

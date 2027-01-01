@@ -61,7 +61,9 @@ export function BrutalButton({
       ]} />
       
       <TouchableOpacity 
-        activeOpacity={0.9}
+        accessibilityRole="button"
+        accessibilityState={{ disabled: Boolean(disabled) }}
+        activeOpacity={0.8}
         onPress={onPress}
         disabled={disabled}
         style={[
@@ -70,6 +72,7 @@ export function BrutalButton({
             backgroundColor: vStyles.bg, 
             borderColor: vStyles.border,
             opacity: disabled ? 0.5 : 1,
+            minHeight: small ? 40 : 48,
             paddingVertical: small ? Spacing.xs : Spacing.md,
             paddingHorizontal: small ? Spacing.sm : Spacing.xl,
           }
@@ -78,7 +81,7 @@ export function BrutalButton({
         <Text style={[
           styles.text, 
           { 
-            color: variant === 'outline' ? (vStyles.text || theme.text) : theme.background,
+            color: variant === 'danger' ? '#FFFFFF' : variant === 'outline' ? theme.text : theme.background,
             fontSize: small ? Typography.sizes.xs : Typography.sizes.md,
             fontFamily: small ? Typography.fonts.mono : Typography.fonts.bold,
           },
